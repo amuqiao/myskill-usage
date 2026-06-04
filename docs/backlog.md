@@ -18,6 +18,7 @@
 
 ## P1：数据治理
 
+- 增加 `data:backfill --dry-run/--write`，用于服务停机后从 Codex sessions 回补真实 Skill 调用记录；默认先 dry-run，写入时按稳定事件 ID 去重并生成备份。
 - 增加按月份归档事件文件，例如 `skill-events-2026-06.jsonl`。
 - 增加 `data:compact`，输出去重后的紧凑 JSONL，并保留备份。
 - 增加 `data:export`，导出 CSV 或聚合 JSON 供外部分析。

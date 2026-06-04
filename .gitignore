@@ -1,1 +1,3 @@
 /data/dashboard-process.json
+/logs/*
+!/logs/.gitkeep

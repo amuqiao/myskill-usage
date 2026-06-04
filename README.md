@@ -114,11 +114,145 @@ chmod +x scripts/status-codex-monitor.sh
 ./scripts/status-codex-monitor.sh
 ```
 
+重启后台服务：
+
+```bash
+npm run codex:restart
+```
+
+Windows：
+
+```bat
+scripts\restart-codex-monitor.cmd
+```
+
+Ubuntu：
+
+```bash
+chmod +x scripts/restart-codex-monitor.sh
+./scripts/restart-codex-monitor.sh
+```
+
+诊断后台服务、数据文件、健康检查和最近错误日志：
+
+```bash
+npm run codex:doctor
+```
+
 重置持久化数据（清空 events/stdout/stderr）：
 
 ```bash
 node scripts/codex-manager.js reset-data
 ```
+
+## Docker Compose 后台运行
+
+Compose 模式用于长期后台运行和自恢复，不替代 `codex-manager` 本机安装模式。容器内直接执行 `node server.js`，由 Docker 负责重启和健康检查。
+
+启动：
+
+```bash
+docker compose up -d --build
+```
+
+等价 npm 简写：
+
+```bash
+npm run docker:start
+```
+
+查看容器日志：
+
+```bash
+docker compose logs -f skill-usage
+```
+
+等价 npm 简写：
+
+```bash
+npm run docker:logs
+```
+
+停止：
+
+```bash
+docker compose stop
+```
+
+等价 npm 简写：
+
+```bash
+npm run docker:stop
+```
+
+查看状态：
+
+```bash
+docker compose ps
+```
+
+输出状态、访问地址、健康检查地址和日志目录：
+
+```bash
+npm run docker:status
+```
+
+重启：
+
+```bash
+docker compose restart skill-usage
+```
+
+等价 npm 简写：
+
+```bash
+npm run docker:restart
+```
+
+清理容器和默认网络：
+
+```bash
+docker compose down
+```
+
+等价 npm 简写：
+
+```bash
+npm run docker:down
+```
+
+默认挂载：
+
+```text
+~/.codex  -> /codex-home
+./logs    -> /app/logs
+```
+
+容器内环境变量：
+
+```text
+HOST=0.0.0.0
+PORT=3210
+CODEX_HOME=/codex-home
+ENABLE_CODEX_MONITOR=1
+CODEX_MONITOR_IGNORED_SKILLS=skill-usage
+LOG_DIR=/app/logs
+```
+
+项目日志目录：
+
+```text
+logs/
+├── dashboard.stdout.log
+└── dashboard.stderr.log
+```
+
+说明：
+
+- Compose 只把端口发布到 `127.0.0.1:3210`。
+- `./logs` 下的日志文件不提交到 git，仅保留目录占位文件。
+- 默认忽略 `skill-usage` 自身，避免维护看板时产生自引用调用记录。
+- 如果 Linux 下挂载目录权限不匹配，可设置 `SKILL_USAGE_UID` / `SKILL_USAGE_GID` 后再启动。
 
 自动监控原理：
 
@@ -127,12 +261,13 @@ node scripts/codex-manager.js reset-data
 - 识别其中是否访问了 `CODEX_HOME/skills/...`
 - 按 `session + turn + skill` 聚合成一次 skill 调用
 - 自动写入 `CODEX_HOME/data/skill-usage` 下的事件流和 JSONL 数据文件
-- 启动前会检查 `dashboard-process.json`，已在运行时不会重复拉起
+- 启动前会检查 `dashboard-process.json` 和 `/api/healthz`，进程存在但 HTTP 无响应时会自动重启
 
 ## API 接口
 
 | 接口 | 方法 | 说明 |
 |----------|--------|-------------|
+| `/api/healthz` | GET | 返回服务、数据文件、事件监听和监控线程健康状态 |
 | `/api/stats` | GET | 返回聚合统计快照 |
 | `/api/events` | POST | 写入一条或多条事件 |
 | `/api/stream` | GET | SSE 实时更新流 |
@@ -198,6 +333,8 @@ skill-usage/
 │   ├── codex-log-monitor.js
 │   ├── start-codex-monitor.cmd
 │   ├── start-codex-monitor.sh
+│   ├── restart-codex-monitor.cmd
+│   ├── restart-codex-monitor.sh
 │   ├── stop-codex-monitor.cmd
 │   ├── stop-codex-monitor.sh
 │   ├── status-codex-monitor.cmd
@@ -223,5 +360,7 @@ CODEX_HOME/data/skill-usage/
 | `HOST` | 127.0.0.1 | 绑定地址 |
 | `ENABLE_CODEX_MONITOR` | `0` | 设为 `1` 时开启 Codex 日志监控 |
 | `CODEX_HOME` | `%USERPROFILE%\.codex` | Codex 主目录 |
+| `CODEX_MONITOR_IGNORED_SKILLS` | `skill-usage` | 自动监控时忽略的 skill，多个用逗号分隔 |
+| `LOG_DIR` | 空 | 设置后将 stdout/stderr 同步写入该目录 |
 | `CODEX_MONITOR_POLL_MS` | `1500` | 日志轮询间隔 |
 | `CODEX_MONITOR_IDLE_MS` | `12000` | 识别到一次调用后，空闲多久才落盘 |

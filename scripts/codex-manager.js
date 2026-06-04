@@ -117,15 +117,30 @@ async function probeHttpHealth({ host, port, timeoutMs = 1200 }) {
       {
         host,
         port,
-        path: "/",
-        method: "HEAD",
+        path: "/api/healthz",
+        method: "GET",
         timeout: timeoutMs
       },
       (res) => {
-        res.resume();
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 500,
-          statusCode: res.statusCode
+        const chunks = [];
+        res.on("data", (chunk) => {
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          let body = null;
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (text.trim()) {
+            try {
+              body = JSON.parse(text);
+            } catch {
+              body = null;
+            }
+          }
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300 && body?.ok !== false,
+            statusCode: res.statusCode,
+            body
+          });
         });
       }
     );
@@ -168,12 +183,17 @@ async function readJsonIfExists(filePath) {
     return null;
   }
 
-  const content = await fsp.readFile(filePath, "utf8");
-  if (!content.trim()) {
-    return null;
-  }
+  try {
+    const content = await fsp.readFile(filePath, "utf8");
+    if (!content.trim()) {
+      return null;
+    }
 
-  return JSON.parse(content);
+    return JSON.parse(content);
+  } catch (error) {
+    error.message = `无法读取 JSON 文件 ${filePath}: ${error.message}`;
+    throw error;
+  }
 }
 
 async function writeJson(filePath, value) {
@@ -398,6 +418,11 @@ async function startManagedServer({ rootDir, codexHome, dataRoot, port, host }) 
   return state;
 }
 
+async function restartManagedServer({ rootDir, codexHome, dataRoot, port, host }) {
+  await stopManagedServer(rootDir);
+  return startManagedServer({ rootDir, codexHome, dataRoot, port, host });
+}
+
 async function stopManagedServer(rootDir) {
   const pidFile = getPidFile(rootDir);
   const state = await readJsonIfExists(pidFile);
@@ -435,9 +460,84 @@ async function showStatus(rootDir, dataRoot) {
         ? "无法检查（当前环境无权访问本机端口）"
         : "无响应";
   console.log(`HTTP 状态: ${httpStatus}`);
+  if (health.statusCode) {
+    console.log(`HTTP 状态码: ${health.statusCode}`);
+  }
+  if (health.body?.status) {
+    console.log(`服务健康: ${health.body.status}`);
+  }
+  if (health.body?.storage) {
+    console.log(`数据文件: ${health.body.storage.ok ? "正常" : "异常"}`);
+  }
+  if (health.body?.eventWatcher) {
+    console.log(`事件监听: ${health.body.eventWatcher.mode}`);
+  }
   console.log(`Codex 监控目录: ${state.codexHome}`);
   console.log(`安装目录: ${state.rootDir}`);
   console.log(`数据目录: ${state.dataRoot || dataRoot}`);
+}
+
+async function showDoctor(rootDir, dataRoot) {
+  console.log("Skill Usage Doctor");
+  console.log(`安装目录: ${rootDir}`);
+  console.log(`数据目录: ${dataRoot}`);
+  console.log(`事件文件: ${getPersistentEventsFile(dataRoot)}`);
+  console.log(`stdout 日志: ${getPersistentStdoutLog(dataRoot)}`);
+  console.log(`stderr 日志: ${getPersistentStderrLog(dataRoot)}`);
+
+  const pidFile = getPidFile(rootDir);
+  const state = await readJsonIfExists(pidFile);
+  if (!state) {
+    console.log("PID 文件: 不存在");
+  } else {
+    console.log(`PID 文件: ${pidFile}`);
+    console.log(`PID: ${state.pid}`);
+    console.log(`进程: ${isProcessAlive(state.pid) ? "存在" : "不存在"}`);
+    console.log(`访问地址: http://${state.host}:${state.port}`);
+
+    const health = await probeHttpHealth({ ...state, timeoutMs: 2500 });
+    console.log(
+      `HTTP: ${
+        health.ok
+          ? "正常"
+          : health.reason === "EPERM"
+            ? "无法检查（当前环境无权访问本机端口）"
+            : `异常${health.reason ? ` (${health.reason})` : ""}`
+      }`
+    );
+    if (health.statusCode) {
+      console.log(`HTTP 状态码: ${health.statusCode}`);
+    }
+    if (health.body) {
+      console.log(`服务状态: ${health.body.status || "unknown"}`);
+      console.log(`存储状态: ${health.body.storage?.ok ? "正常" : "异常"}`);
+      console.log(`事件监听: ${health.body.eventWatcher?.mode || "unknown"}`);
+      console.log(`SSE 客户端: ${health.body.sseClients ?? 0}`);
+      if (health.body.storage?.error) {
+        console.log(`存储错误: ${health.body.storage.error}`);
+      }
+      if (health.body.eventWatcher?.error) {
+        console.log(`监听错误: ${health.body.eventWatcher.error}`);
+      }
+    }
+  }
+
+  const requiredPaths = [
+    rootDir,
+    dataRoot,
+    getPersistentEventsFile(dataRoot),
+    getPersistentStdoutLog(dataRoot),
+    getPersistentStderrLog(dataRoot)
+  ];
+  for (const filePath of requiredPaths) {
+    console.log(`${filePath}: ${(await pathExists(filePath)) ? "存在" : "缺失"}`);
+  }
+
+  const stderrTail = await readLastLogLines(getPersistentStderrLog(dataRoot), 10);
+  if (stderrTail) {
+    console.log("stderr 最近日志:");
+    console.log(stderrTail);
+  }
 }
 
 async function main() {
@@ -473,9 +573,19 @@ async function main() {
     case "install-and-start": {
       const running = await readProcessState(installRoot);
       if (running) {
-        console.log(`dashboard 已在运行，PID: ${running.pid}`);
-        console.log(`访问地址: http://${running.host}:${running.port}`);
-        return;
+        const health = await probeHttpHealth(running);
+        if (health.ok) {
+          console.log(`dashboard 已在运行，PID: ${running.pid}`);
+          console.log(`访问地址: http://${running.host}:${running.port}`);
+          return;
+        }
+
+        if (health.reason === "EPERM") {
+          throw new Error("dashboard 进程存在，但当前环境无权检查 HTTP 状态。请在终端中访问或执行 status。");
+        }
+
+        console.log(`dashboard 进程存在但 HTTP 无响应，正在重启，PID: ${running.pid}`);
+        await stopProcessState(installRoot, running);
       }
 
       if (path.resolve(SOURCE_ROOT) !== path.resolve(installRoot)) {
@@ -494,12 +604,29 @@ async function main() {
       });
       break;
     }
+    case "restart": {
+      if (!(await pathExists(installRoot))) {
+        throw new Error(`未找到已安装目录: ${installRoot}。请先执行 install。`);
+      }
+      await restartManagedServer({
+        rootDir: installRoot,
+        codexHome,
+        dataRoot,
+        port,
+        host
+      });
+      break;
+    }
     case "stop": {
       await stopManagedServer(installRoot);
       break;
     }
     case "status": {
       await showStatus(installRoot, dataRoot);
+      break;
+    }
+    case "doctor": {
+      await showDoctor(installRoot, dataRoot);
       break;
     }
     case "reset-data": {
@@ -527,5 +654,6 @@ module.exports = {
   resetPersistentData,
   installSkill,
   probeHttpHealth,
-  checkHttpHealth
+  checkHttpHealth,
+  restartManagedServer
 };

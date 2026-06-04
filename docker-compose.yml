@@ -1,0 +1,30 @@
+services:
+  skill-usage:
+    build: .
+    container_name: skill-usage
+    restart: unless-stopped
+    user: "${SKILL_USAGE_UID:-1000}:${SKILL_USAGE_GID:-1000}"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3210
+      CODEX_HOME: /codex-home
+      ENABLE_CODEX_MONITOR: "1"
+      CODEX_MONITOR_IGNORED_SKILLS: skill-usage
+      LOG_DIR: /app/logs
+    ports:
+      - "127.0.0.1:3210:3210"
+    volumes:
+      - "${HOME}/.codex:/codex-home"
+      - "./logs:/app/logs"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3210/api/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

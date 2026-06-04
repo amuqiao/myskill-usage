@@ -4,6 +4,7 @@ const path = require("node:path");
 
 const DEFAULT_POLL_MS = Math.max(500, Number(process.env.CODEX_MONITOR_POLL_MS) || 1500);
 const DEFAULT_IDLE_MS = Math.max(3000, Number(process.env.CODEX_MONITOR_IDLE_MS) || 12000);
+const DEFAULT_IGNORED_SKILLS = ["skill-usage"];
 
 function getDefaultCodexHome() {
   return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -104,6 +105,31 @@ function extractSkillName(args, skillsDir) {
   }
 
   return null;
+}
+
+function normalizeSkillSet(values) {
+  const items = Array.isArray(values) ? values : String(values || "").split(",");
+  return new Set(
+    items
+      .map((value) => String(value || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+function resolveIgnoredSkillNames(options = {}) {
+  if (Array.isArray(options.ignoredSkills)) {
+    return normalizeSkillSet(options.ignoredSkills);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(process.env, "CODEX_MONITOR_IGNORED_SKILLS")) {
+    return normalizeSkillSet(process.env.CODEX_MONITOR_IGNORED_SKILLS);
+  }
+
+  return normalizeSkillSet(DEFAULT_IGNORED_SKILLS);
+}
+
+function isIgnoredSkill(skill, ignoredSkillNames) {
+  return ignoredSkillNames.has(String(skill || "").trim().toLowerCase());
 }
 
 function updateSessionContext(record, context = {}) {
@@ -273,6 +299,7 @@ function startCodexLogMonitor(options) {
   const startAtEnd = options.startAtEnd !== false;
   const skillsDir = path.join(codexHome, "skills");
   const sessionsDir = options.sessionsDir || path.join(codexHome, "sessions");
+  const ignoredSkillNames = resolveIgnoredSkillNames(options);
 
   const state = {
     polling: false,
@@ -284,6 +311,7 @@ function startCodexLogMonitor(options) {
     lastMatchedAt: null,
     lastFlushAt: null,
     matchedLines: 0,
+    ignoredLines: 0,
     emittedEvents: 0,
     sessionFiles: new Map()
   };
@@ -358,6 +386,11 @@ function startCodexLogMonitor(options) {
     fileState.context = updateSessionContext(record, fileState.context);
     const parsed = parseSessionFunctionCallRecord(record, skillsDir, fileState.context);
     if (!parsed) {
+      return;
+    }
+
+    if (isIgnoredSkill(parsed.skill, ignoredSkillNames)) {
+      state.ignoredLines += 1;
       return;
     }
 
@@ -465,9 +498,11 @@ function startCodexLogMonitor(options) {
         lastMatchedAt: state.lastMatchedAt,
         lastFlushAt: state.lastFlushAt,
         matchedLines: state.matchedLines,
+        ignoredLines: state.ignoredLines,
         emittedEvents: state.emittedEvents,
         activeInvocations: state.activeInvocations.size,
         trackedSessionFiles: state.sessionFiles.size,
+        ignoredSkills: Array.from(ignoredSkillNames).sort(),
         closed: state.closed,
         sessionsDir,
         skillsDir,
@@ -483,5 +518,7 @@ function startCodexLogMonitor(options) {
 module.exports = {
   getDefaultCodexHome,
   parseSessionFunctionCallRecord,
+  resolveIgnoredSkillNames,
+  isIgnoredSkill,
   startCodexLogMonitor
 };

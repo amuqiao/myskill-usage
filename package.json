@@ -8,8 +8,17 @@
     "test": "node --test tests/**/*.test.js",
     "codex:install": "node scripts/codex-manager.js install",
     "codex:start": "node scripts/codex-manager.js install-and-start",
+    "codex:restart": "node scripts/codex-manager.js restart",
     "codex:stop": "node scripts/codex-manager.js stop",
-    "codex:status": "node scripts/codex-manager.js status"
+    "codex:status": "node scripts/codex-manager.js status",
+    "codex:doctor": "node scripts/codex-manager.js doctor",
+    "docker:start": "docker compose up -d --build",
+    "docker:stop": "docker compose stop",
+    "docker:restart": "docker compose restart skill-usage",
+    "docker:status": "node scripts/docker-status.js",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f skill-usage"
   },
   "keywords": [
     "dashboard",

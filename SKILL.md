@@ -75,10 +75,124 @@ chmod +x scripts/status-codex-monitor.sh
 ./scripts/status-codex-monitor.sh
 ```
 
+Restart:
+```bash
+npm run codex:restart
+```
+
+Windows script:
+```bat
+scripts\restart-codex-monitor.cmd
+```
+
+Ubuntu script:
+```bash
+chmod +x scripts/restart-codex-monitor.sh
+./scripts/restart-codex-monitor.sh
+```
+
+Doctor:
+```bash
+npm run codex:doctor
+```
+
 Reset persistent data (clear events/stdout/stderr):
 ```bash
 node scripts/codex-manager.js reset-data
 ```
+
+## Docker Compose
+
+Compose mode is optional and intended for long-running local background service management. It runs `node server.js` directly and lets Docker handle restart and health checks.
+
+Start:
+```bash
+docker compose up -d --build
+```
+
+Equivalent npm shortcut:
+```bash
+npm run docker:start
+```
+
+Logs:
+```bash
+docker compose logs -f skill-usage
+```
+
+Equivalent npm shortcut:
+```bash
+npm run docker:logs
+```
+
+Stop:
+```bash
+docker compose stop
+```
+
+Equivalent npm shortcut:
+```bash
+npm run docker:stop
+```
+
+Status:
+```bash
+docker compose ps
+```
+
+Status with URLs, health check URL, and log path:
+```bash
+npm run docker:status
+```
+
+Restart:
+```bash
+docker compose restart skill-usage
+```
+
+Equivalent npm shortcut:
+```bash
+npm run docker:restart
+```
+
+Remove stopped container and default network:
+```bash
+docker compose down
+```
+
+Equivalent npm shortcut:
+```bash
+npm run docker:down
+```
+
+Default mounts:
+```text
+~/.codex  -> /codex-home
+./logs    -> /app/logs
+```
+
+Container environment:
+```text
+HOST=0.0.0.0
+PORT=3210
+CODEX_HOME=/codex-home
+ENABLE_CODEX_MONITOR=1
+CODEX_MONITOR_IGNORED_SKILLS=skill-usage
+LOG_DIR=/app/logs
+```
+
+Mounted project logs:
+```text
+logs/
+├── dashboard.stdout.log
+└── dashboard.stderr.log
+```
+
+Notes:
+- Compose publishes only `127.0.0.1:3210`.
+- Runtime log files under `logs/` are ignored by git.
+- The monitor ignores `skill-usage` by default to avoid self-referential dashboard maintenance records.
+- On Linux, set `SKILL_USAGE_UID` / `SKILL_USAGE_GID` if bind-mounted directory permissions need to match the host user.
 
 Persistent data path:
 ```text
@@ -107,6 +221,8 @@ skill-usage/
 │   ├── codex-manager.js
 │   ├── start-codex-monitor.cmd
 │   ├── start-codex-monitor.sh
+│   ├── restart-codex-monitor.cmd
+│   ├── restart-codex-monitor.sh
 │   ├── stop-codex-monitor.cmd
 │   ├── stop-codex-monitor.sh
 │   ├── status-codex-monitor.cmd
@@ -138,6 +254,9 @@ CODEX_HOME/data/skill-usage/
 | Quick path copy | Copies Codex and dashboard paths directly from the UI |
 
 ## API Endpoints
+
+### GET /api/healthz
+Returns process, storage, event watcher, SSE, and Codex monitor health state.
 
 ### GET /api/stats
 Returns aggregated statistics snapshot.
@@ -222,6 +341,8 @@ Detection rule:
 | MAX_TIMELINE_BUCKETS | 24 | Timeline hour buckets |
 | ENABLE_CODEX_MONITOR | 0 | Enable Codex log watcher when set to `1` |
 | CODEX_HOME | `%USERPROFILE%\.codex` | Codex home directory |
+| CODEX_MONITOR_IGNORED_SKILLS | skill-usage | Comma-separated skill names ignored by auto-monitor |
+| LOG_DIR | empty | Mirror stdout/stderr logs into this directory when set |
 | CODEX_MONITOR_POLL_MS | 1500 | Log polling interval |
 | CODEX_MONITOR_IDLE_MS | 12000 | Idle window before emitting a usage event |
 

@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
+const util = require("node:util");
 const { randomUUID } = require("node:crypto");
 const { URL } = require("node:url");
 const { startCodexLogMonitor } = require("./scripts/codex-log-monitor");
@@ -19,11 +20,74 @@ const EVENTS_FILE = path.join(DATA_DIR, "skill-events.jsonl");
 const PROCESS_STATE_FILE = path.join(ROOT_DIR, "data", "dashboard-process.json");
 const STDOUT_LOG_FILE = path.join(DATA_DIR, "dashboard.stdout.log");
 const STDERR_LOG_FILE = path.join(DATA_DIR, "dashboard.stderr.log");
+const LOG_DIR = process.env.LOG_DIR ? path.resolve(process.env.LOG_DIR) : "";
+const FILE_STDOUT_LOG = LOG_DIR ? path.join(LOG_DIR, "dashboard.stdout.log") : "";
+const FILE_STDERR_LOG = LOG_DIR ? path.join(LOG_DIR, "dashboard.stderr.log") : "";
 const ENABLE_CODEX_MONITOR = process.env.ENABLE_CODEX_MONITOR === "1";
 
 const sseClients = new Set();
 let broadcastTimer = null;
 let codexMonitor = null;
+let eventsWatcher = null;
+let eventsPoller = null;
+let watcherRetryTimer = null;
+const serviceHealth = {
+  storageReady: false,
+  lastStorageCheckAt: null,
+  lastStorageError: null,
+  fileLoggingReady: !LOG_DIR,
+  fileLoggingError: null,
+  eventWatcherMode: "not-started",
+  eventWatcherStartedAt: null,
+  eventWatcherError: null
+};
+
+let fileLoggingInstalled = false;
+
+function formatLogLine(args) {
+  return `${new Date().toISOString()} ${util.format(...args)}\n`;
+}
+
+async function installFileLogging() {
+  if (!LOG_DIR || fileLoggingInstalled) {
+    return;
+  }
+
+  const originalLog = console.log.bind(console);
+  const originalWarn = console.warn.bind(console);
+  const originalError = console.error.bind(console);
+
+  await fsp.mkdir(LOG_DIR, { recursive: true });
+  await Promise.all([
+    fsp.appendFile(FILE_STDOUT_LOG, "", "utf8"),
+    fsp.appendFile(FILE_STDERR_LOG, "", "utf8")
+  ]);
+
+  function appendLog(filePath, args) {
+    fsp.appendFile(filePath, formatLogLine(args), "utf8").catch((error) => {
+      serviceHealth.fileLoggingReady = false;
+      serviceHealth.fileLoggingError = error.message || String(error);
+      originalError("Failed to write dashboard log file:", error);
+    });
+  }
+
+  console.log = (...args) => {
+    originalLog(...args);
+    appendLog(FILE_STDOUT_LOG, args);
+  };
+  console.warn = (...args) => {
+    originalWarn(...args);
+    appendLog(FILE_STDERR_LOG, args);
+  };
+  console.error = (...args) => {
+    originalError(...args);
+    appendLog(FILE_STDERR_LOG, args);
+  };
+
+  serviceHealth.fileLoggingReady = true;
+  serviceHealth.fileLoggingError = null;
+  fileLoggingInstalled = true;
+}
 
 function mimeTypeFor(filePath) {
   const extension = path.extname(filePath).toLowerCase();
@@ -52,6 +116,23 @@ async function ensureStorage() {
     await fsp.access(EVENTS_FILE, fs.constants.F_OK);
   } catch {
     await fsp.writeFile(EVENTS_FILE, "", "utf8");
+  }
+
+  await verifyStorage();
+}
+
+async function verifyStorage() {
+  try {
+    await fsp.access(EVENTS_FILE, fs.constants.R_OK | fs.constants.W_OK);
+    await fsp.access(DATA_DIR, fs.constants.R_OK | fs.constants.W_OK);
+    serviceHealth.storageReady = true;
+    serviceHealth.lastStorageError = null;
+  } catch (error) {
+    serviceHealth.storageReady = false;
+    serviceHealth.lastStorageError = error.message || String(error);
+    throw error;
+  } finally {
+    serviceHealth.lastStorageCheckAt = new Date().toISOString();
   }
 }
 
@@ -209,6 +290,9 @@ async function getMonitorStatus() {
     codexHome: CODEX_HOME,
     stdoutLogFile: STDOUT_LOG_FILE,
     stderrLogFile: STDERR_LOG_FILE,
+    logDir: LOG_DIR || null,
+    fileStdoutLog: FILE_STDOUT_LOG || null,
+    fileStderrLog: FILE_STDERR_LOG || null,
     managed: {
       active: managedAlive,
       pid: managedAlive ? managedPid : null,
@@ -224,11 +308,64 @@ async function getMonitorStatus() {
           lastMatchedAt: runtime.lastMatchedAt,
           lastFlushAt: runtime.lastFlushAt,
           matchedLines: runtime.matchedLines,
+          ignoredLines: runtime.ignoredLines,
           emittedEvents: runtime.emittedEvents,
           activeInvocations: runtime.activeInvocations,
+          trackedSessionFiles: runtime.trackedSessionFiles,
+          ignoredSkills: runtime.ignoredSkills,
+          sessionsDir: runtime.sessionsDir,
+          skillsDir: runtime.skillsDir,
           closed: runtime.closed
         }
       : null
+  };
+}
+
+async function getHealthStatus() {
+  let storageError = null;
+
+  try {
+    await verifyStorage();
+  } catch (error) {
+    storageError = error.message || String(error);
+  }
+
+  const monitor = await getMonitorStatus();
+  const monitorRuntimeOk =
+    !ENABLE_CODEX_MONITOR || Boolean(monitor.runtime && !monitor.runtime.closed);
+  const ok = !storageError && monitorRuntimeOk && serviceHealth.fileLoggingReady;
+
+  return {
+    ok,
+    status: ok ? "ok" : "degraded",
+    pid: process.pid,
+    host: HOST,
+    port: PORT,
+    startedAt: SERVER_STARTED_AT,
+    uptimeSec: Math.round(process.uptime()),
+    codexHome: CODEX_HOME,
+    dataDir: DATA_DIR,
+    eventsFile: EVENTS_FILE,
+    sseClients: sseClients.size,
+    storage: {
+      ok: !storageError,
+      lastCheckAt: serviceHealth.lastStorageCheckAt,
+      error: storageError || serviceHealth.lastStorageError
+    },
+    fileLogging: {
+      enabled: Boolean(LOG_DIR),
+      ok: serviceHealth.fileLoggingReady,
+      logDir: LOG_DIR || null,
+      stdoutLogFile: FILE_STDOUT_LOG || null,
+      stderrLogFile: FILE_STDERR_LOG || null,
+      error: serviceHealth.fileLoggingError
+    },
+    eventWatcher: {
+      mode: serviceHealth.eventWatcherMode,
+      startedAt: serviceHealth.eventWatcherStartedAt,
+      error: serviceHealth.eventWatcherError
+    },
+    monitor
   };
 }
 
@@ -282,7 +419,11 @@ async function broadcastSnapshot() {
 
   const payload = `event: snapshot\ndata: ${JSON.stringify(await getSnapshot("12h"))}\n\n`;
   for (const client of sseClients) {
-    client.write(payload);
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
   }
 }
 
@@ -295,10 +436,70 @@ function scheduleBroadcast() {
   }, 80);
 }
 
-function startFileWatcher() {
-  fs.watch(EVENTS_FILE, { persistent: true }, () => {
+function startPollingWatcher() {
+  if (eventsPoller) {
+    return;
+  }
+
+  serviceHealth.eventWatcherMode = "polling";
+  serviceHealth.eventWatcherStartedAt = new Date().toISOString();
+  eventsPoller = setInterval(() => {
     scheduleBroadcast();
-  });
+  }, 5000);
+}
+
+function closeFileWatcher() {
+  if (!eventsWatcher) {
+    return;
+  }
+
+  try {
+    eventsWatcher.close();
+  } catch (error) {
+    serviceHealth.eventWatcherError = error.message || String(error);
+  } finally {
+    eventsWatcher = null;
+  }
+}
+
+function scheduleFileWatcherRetry() {
+  if (watcherRetryTimer) {
+    return;
+  }
+
+  watcherRetryTimer = setTimeout(() => {
+    watcherRetryTimer = null;
+    startFileWatcher();
+  }, 10000);
+}
+
+function startFileWatcher() {
+  closeFileWatcher();
+
+  try {
+    eventsWatcher = fs.watch(EVENTS_FILE, { persistent: true }, () => {
+      scheduleBroadcast();
+    });
+    eventsWatcher.on("error", (error) => {
+      serviceHealth.eventWatcherError = error.message || String(error);
+      console.error("Events file watcher failed:", error);
+      closeFileWatcher();
+      startPollingWatcher();
+      scheduleFileWatcherRetry();
+    });
+    if (eventsPoller) {
+      clearInterval(eventsPoller);
+      eventsPoller = null;
+    }
+    serviceHealth.eventWatcherMode = "watch";
+    serviceHealth.eventWatcherStartedAt = new Date().toISOString();
+    serviceHealth.eventWatcherError = null;
+  } catch (error) {
+    serviceHealth.eventWatcherError = error.message || String(error);
+    console.error("Events file watcher unavailable, falling back to polling:", error);
+    startPollingWatcher();
+    scheduleFileWatcherRetry();
+  }
 }
 
 function generateDemoEvents(count = 80) {
@@ -344,6 +545,12 @@ function generateDemoEvents(count = 80) {
 }
 
 async function handleApi(req, res, pathname, url) {
+  if (req.method === "GET" && pathname === "/api/healthz") {
+    const health = await getHealthStatus();
+    sendJson(res, health.ok ? 200 : 503, health);
+    return;
+  }
+
   if (req.method === "GET" && pathname === "/api/stats") {
     const range = normalizeRange(url.searchParams.get("range") || "12h");
     sendJson(res, 200, await getSnapshot(range));
@@ -374,10 +581,23 @@ async function handleApi(req, res, pathname, url) {
 
     res.write(": connected\n\n");
     sseClients.add(res);
-    res.write(`event: snapshot\ndata: ${JSON.stringify(await getSnapshot("12h"))}\n\n`);
+    try {
+      res.write(`event: snapshot\ndata: ${JSON.stringify(await getSnapshot("12h"))}\n\n`);
+    } catch (error) {
+      res.write(
+        `event: error\ndata: ${JSON.stringify({
+          message: error.message || "Failed to load initial snapshot."
+        })}\n\n`
+      );
+    }
 
     const heartbeat = setInterval(() => {
-      res.write(`event: heartbeat\ndata: {"ts":"${new Date().toISOString()}"}\n\n`);
+      try {
+        res.write(`event: heartbeat\ndata: {"ts":"${new Date().toISOString()}"}\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
     }, 15000);
 
     req.on("close", () => {
@@ -409,6 +629,7 @@ async function requestHandler(req, res) {
 }
 
 async function start() {
+  await installFileLogging();
   await ensureStorage();
   startFileWatcher();
 
@@ -420,6 +641,24 @@ async function start() {
   }
 
   const server = http.createServer(requestHandler);
+  server.on("error", (error) => {
+    if (error.code === "EADDRINUSE") {
+      console.error(`Failed to start server: ${HOST}:${PORT} is already in use.`);
+    } else if (error.code === "EACCES" || error.code === "EPERM") {
+      console.error(`Failed to start server: no permission to bind ${HOST}:${PORT}.`);
+    } else {
+      console.error("Failed to start server:", error);
+    }
+    process.exitCode = 1;
+    closeFileWatcher();
+    if (eventsPoller) {
+      clearInterval(eventsPoller);
+    }
+    if (watcherRetryTimer) {
+      clearTimeout(watcherRetryTimer);
+    }
+    setTimeout(() => process.exit(1), 10);
+  });
   server.listen(PORT, HOST, () => {
     console.log(`Skill dashboard running at http://${HOST}:${PORT}`);
   });

@@ -5,6 +5,17 @@ const path = require("node:path");
 const DEFAULT_POLL_MS = Math.max(500, Number(process.env.CODEX_MONITOR_POLL_MS) || 1500);
 const DEFAULT_IDLE_MS = Math.max(3000, Number(process.env.CODEX_MONITOR_IDLE_MS) || 12000);
 const DEFAULT_IGNORED_SKILLS = ["skill-usage"];
+const MAINTENANCE_FILE_NAMES = new Set([
+  "README.md",
+  "Dockerfile",
+  "docker-compose.yml",
+  "compose.yml",
+  "package.json",
+  "package-lock.json",
+  ".gitignore",
+  ".dockerignore"
+]);
+const MAINTENANCE_COMMAND_RE = /\b(git|docker|docker-compose|npm|yarn|pnpm|apply_patch|perl|mv|cp|rm|mkdir|rmdir|chmod|chown)\b/;
 
 function getDefaultCodexHome() {
   return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -34,9 +45,13 @@ function collectStringValues(value, results) {
   }
 }
 
+function normalizePathForMatch(value) {
+  return path.normalize(normalizeWindowsPath(value));
+}
+
 function deriveSkillNameFromResolvedPath(candidatePath, skillsDir) {
-  const normalizedSkillsDir = path.normalize(normalizeWindowsPath(skillsDir));
-  const normalizedCandidate = path.normalize(normalizeWindowsPath(candidatePath));
+  const normalizedSkillsDir = normalizePathForMatch(skillsDir);
+  const normalizedCandidate = normalizePathForMatch(candidatePath);
   const lowerSkillsDir = normalizedSkillsDir.toLowerCase();
   const lowerCandidate = normalizedCandidate.toLowerCase();
 
@@ -60,6 +75,28 @@ function deriveSkillNameFromResolvedPath(candidatePath, skillsDir) {
   }
 
   return parts[0];
+}
+
+function describeSkillPath(candidatePath, skillsDir) {
+  const skill = deriveSkillNameFromResolvedPath(candidatePath, skillsDir);
+  if (!skill) {
+    return null;
+  }
+
+  const normalizedSkillsDir = normalizePathForMatch(skillsDir);
+  const normalizedCandidate = normalizePathForMatch(candidatePath);
+  let relativePath = normalizedCandidate.slice(normalizedSkillsDir.length);
+  relativePath = relativePath.replace(/^\\+/, "");
+  const parts = relativePath.split("\\").filter(Boolean);
+  const relativeToSkill = parts.slice(1).join("/");
+  const basename = parts.length ? parts[parts.length - 1] : "";
+
+  return {
+    skill,
+    candidatePath,
+    relativeToSkill,
+    basename
+  };
 }
 
 function deriveSkillNameFromText(text, skillsDir) {
@@ -88,19 +125,63 @@ function deriveSkillNameFromText(text, skillsDir) {
   return deriveSkillNameFromResolvedPath(candidatePath, skillsDir);
 }
 
+function describeSkillPathFromText(text, skillsDir) {
+  const normalizedText = normalizeWindowsPath(text);
+  const normalizedSkillsDir = path.normalize(normalizeWindowsPath(skillsDir));
+  const lowerText = normalizedText.toLowerCase();
+  const lowerSkillsDir = normalizedSkillsDir.toLowerCase();
+  const index = lowerText.indexOf(lowerSkillsDir);
+
+  if (index === -1) {
+    return null;
+  }
+
+  let endIndex = normalizedText.length;
+  const terminators = ['"', "'", "`", " ", "\t", "\r", "\n", ")", "]", "}", ","];
+
+  for (let position = index; position < normalizedText.length; position += 1) {
+    const character = normalizedText[position];
+    if (position > index && terminators.includes(character)) {
+      endIndex = position;
+      break;
+    }
+  }
+
+  return describeSkillPath(normalizedText.slice(index, endIndex), skillsDir);
+}
+
 function extractSkillName(args, skillsDir) {
+  const detection = extractSkillDetection(args, skillsDir);
+  return detection ? detection.skill : null;
+}
+
+function extractSkillDetection(args, skillsDir) {
   const candidates = [];
   collectStringValues(args, candidates);
 
   for (const candidate of candidates) {
-    const directMatch = deriveSkillNameFromResolvedPath(candidate, skillsDir);
+    const directInfo = describeSkillPath(candidate, skillsDir);
+    const directMatch = directInfo?.skill;
     if (directMatch) {
-      return directMatch;
+      return {
+        skill: directMatch,
+        evidencePath: directInfo.candidatePath,
+        evidenceFile: directInfo.relativeToSkill,
+        confidence: directInfo.basename === "SKILL.md" ? "high" : "low",
+        detectionReason: directInfo.basename === "SKILL.md" ? "skill-doc-read" : "skill-path-access"
+      };
     }
 
-    const embeddedMatch = deriveSkillNameFromText(candidate, skillsDir);
+    const embeddedInfo = describeSkillPathFromText(candidate, skillsDir);
+    const embeddedMatch = embeddedInfo?.skill || deriveSkillNameFromText(candidate, skillsDir);
     if (embeddedMatch) {
-      return embeddedMatch;
+      return {
+        skill: embeddedMatch,
+        evidencePath: embeddedInfo?.candidatePath || candidate,
+        evidenceFile: embeddedInfo?.relativeToSkill || "",
+        confidence: embeddedInfo?.basename === "SKILL.md" ? "high" : "low",
+        detectionReason: embeddedInfo?.basename === "SKILL.md" ? "skill-doc-read" : "skill-path-access"
+      };
     }
   }
 
@@ -130,6 +211,44 @@ function resolveIgnoredSkillNames(options = {}) {
 
 function isIgnoredSkill(skill, ignoredSkillNames) {
   return ignoredSkillNames.has(String(skill || "").trim().toLowerCase());
+}
+
+function stringContainsSkillRoot(value, skillsDir, skill) {
+  const normalizedValue = normalizePathForMatch(value).toLowerCase();
+  const skillRoot = path.join(skillsDir, skill).replace(/\//g, "\\").toLowerCase();
+  return normalizedValue.includes(skillRoot);
+}
+
+function getCommandText(args) {
+  if (!args || typeof args !== "object") {
+    return "";
+  }
+
+  const commandFields = [args.cmd, args.command, args.script, args.input].filter(Boolean);
+  return commandFields.map((value) => String(value)).join("\n");
+}
+
+function isMaintenanceAccess(args, payloadName, detection, skillsDir) {
+  const commandText = getCommandText(args);
+  const workdir = args && typeof args.workdir === "string" ? args.workdir : "";
+
+  if (payloadName && /apply_patch|write_stdin/i.test(payloadName)) {
+    return true;
+  }
+
+  if (commandText && MAINTENANCE_COMMAND_RE.test(commandText)) {
+    return true;
+  }
+
+  if (workdir && stringContainsSkillRoot(workdir, skillsDir, detection.skill)) {
+    return true;
+  }
+
+  if (detection.evidenceFile && MAINTENANCE_FILE_NAMES.has(path.basename(detection.evidenceFile))) {
+    return true;
+  }
+
+  return false;
 }
 
 function updateSessionContext(record, context = {}) {
@@ -175,8 +294,12 @@ function parseSessionFunctionCallRecord(record, skillsDir, context = {}) {
     return null;
   }
 
-  const skill = extractSkillName(args, skillsDir);
-  if (!skill) {
+  const detection = extractSkillDetection(args, skillsDir);
+  if (!detection) {
+    return null;
+  }
+
+  if (detection.confidence !== "high" || isMaintenanceAccess(args, payload.name, detection, skillsDir)) {
     return null;
   }
 
@@ -196,11 +319,15 @@ function parseSessionFunctionCallRecord(record, skillsDir, context = {}) {
 
   return {
     timestamp,
-    skill,
+    skill: detection.skill,
     sessionId,
     turnId,
     toolName: payload.name,
-    model: typeof context.model === "string" && context.model ? context.model : "unknown"
+    model: typeof context.model === "string" && context.model ? context.model : "unknown",
+    confidence: detection.confidence,
+    detectionReason: detection.detectionReason,
+    evidencePath: detection.evidencePath,
+    eventKey: `${sessionId}:${turnId}:${detection.skill}`
   };
 }
 
@@ -227,6 +354,7 @@ function buildMonitorEvent(invocation) {
   );
 
   return {
+    id: `codex:${invocation.sessionId}:${invocation.turnId}:${invocation.skill}`,
     skill: invocation.skill,
     status: "success",
     startedAt: invocation.startedAt.toISOString(),
@@ -239,6 +367,10 @@ function buildMonitorEvent(invocation) {
     details: `Auto-detected from Codex ${invocation.sourceLabel} (${invocation.toolCalls} tool calls in one turn).`,
     metadata: {
       monitor: invocation.monitorSource,
+      confidence: invocation.confidence || "high",
+      detectionReason: invocation.detectionReason || "skill-doc-read",
+      eventKey: `${invocation.sessionId}:${invocation.turnId}:${invocation.skill}`,
+      evidencePath: invocation.evidencePath || "",
       sessionId: invocation.sessionId,
       turnId: invocation.turnId,
       toolCalls: invocation.toolCalls,
@@ -366,6 +498,9 @@ function startCodexLogMonitor(options) {
       threadId: parsed.threadId || null,
       turnId: parsed.turnId,
       model: parsed.model,
+      confidence: parsed.confidence,
+      detectionReason: parsed.detectionReason,
+      evidencePath: parsed.evidencePath,
       toolCalls: 1,
       lastToolName: parsed.toolName,
       startedAt: parsed.timestamp,
@@ -520,5 +655,6 @@ module.exports = {
   parseSessionFunctionCallRecord,
   resolveIgnoredSkillNames,
   isIgnoredSkill,
+  buildMonitorEvent,
   startCodexLogMonitor
 };

@@ -101,6 +101,28 @@ Reset persistent data (clear events/stdout/stderr):
 node scripts/codex-manager.js reset-data
 ```
 
+## Data Maintenance
+
+Stats:
+```bash
+npm run data:stats
+```
+
+Clean historical self-monitor false positives:
+```bash
+npm run data:clean-self
+```
+
+Dedupe by event `id`:
+```bash
+npm run data:dedupe
+```
+
+Notes:
+- `data:clean-self` only removes `skill=skill-usage && source=codex-monitor`.
+- Mutating data commands create `.bak-YYYYMMDD-HHmmss` backups first.
+- Auto-monitor events use stable ids: `codex:${sessionId}:${turnId}:${skill}`.
+
 ## Docker Compose
 
 Compose mode is optional and intended for long-running local background service management. It runs `node server.js` directly and lets Docker handle restart and health checks.
@@ -327,8 +349,8 @@ npm run codex:start
 
 Detection rule:
 - Parse function-call records from `sessions/**/*.jsonl`
-- Infer the skill name from any path under `CODEX_HOME/skills/...`
-- Group by `session + turn + skill`
+- Persist only high-confidence `SKILL.md` reads as true skill usage
+- Group by `session + turn + skill` and use a stable event id for dedupe
 - Flush a completed usage event after a short idle window
 
 ## Configuration
@@ -345,6 +367,7 @@ Detection rule:
 | LOG_DIR | empty | Mirror stdout/stderr logs into this directory when set |
 | CODEX_MONITOR_POLL_MS | 1500 | Log polling interval |
 | CODEX_MONITOR_IDLE_MS | 12000 | Idle window before emitting a usage event |
+| CODEX_MONITOR_STALE_MS | 120000 | Health threshold for stale monitor polling |
 
 ## Troubleshooting
 

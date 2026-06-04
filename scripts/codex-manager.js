@@ -336,6 +336,15 @@ async function readLastLogLines(filePath, limit = 20) {
   return content.split(/\r?\n/).filter(Boolean).slice(-limit).join("\n");
 }
 
+async function getFileSize(filePath) {
+  try {
+    const stat = await fsp.stat(filePath);
+    return stat.size;
+  } catch {
+    return null;
+  }
+}
+
 async function startManagedServer({ rootDir, codexHome, dataRoot, port, host }) {
   const existing = await readProcessState(rootDir);
   if (existing) {
@@ -477,11 +486,15 @@ async function showStatus(rootDir, dataRoot) {
   console.log(`数据目录: ${state.dataRoot || dataRoot}`);
 }
 
-async function showDoctor(rootDir, dataRoot) {
+async function showDoctor(rootDir, dataRoot, codexHome) {
+  const sessionsDir = path.join(codexHome, "sessions");
+  const eventsFile = getPersistentEventsFile(dataRoot);
   console.log("Skill Usage Doctor");
   console.log(`安装目录: ${rootDir}`);
   console.log(`数据目录: ${dataRoot}`);
-  console.log(`事件文件: ${getPersistentEventsFile(dataRoot)}`);
+  console.log(`Sessions 目录: ${sessionsDir}`);
+  console.log(`事件文件: ${eventsFile}`);
+  console.log(`事件文件大小: ${(await getFileSize(eventsFile)) ?? "unknown"} bytes`);
   console.log(`stdout 日志: ${getPersistentStdoutLog(dataRoot)}`);
   console.log(`stderr 日志: ${getPersistentStderrLog(dataRoot)}`);
 
@@ -511,13 +524,20 @@ async function showDoctor(rootDir, dataRoot) {
     if (health.body) {
       console.log(`服务状态: ${health.body.status || "unknown"}`);
       console.log(`存储状态: ${health.body.storage?.ok ? "正常" : "异常"}`);
+      console.log(`Sessions 状态: ${health.body.sessions?.ok ? "正常" : "异常"}`);
       console.log(`事件监听: ${health.body.eventWatcher?.mode || "unknown"}`);
+      console.log(`最近轮询: ${health.body.monitor?.runtime?.lastPollAt || "unknown"}`);
+      console.log(`已忽略行数: ${health.body.monitor?.runtime?.ignoredLines ?? 0}`);
+      console.log(`忽略 skills: ${(health.body.monitor?.runtime?.ignoredSkills || []).join(", ") || "none"}`);
       console.log(`SSE 客户端: ${health.body.sseClients ?? 0}`);
       if (health.body.storage?.error) {
         console.log(`存储错误: ${health.body.storage.error}`);
       }
       if (health.body.eventWatcher?.error) {
         console.log(`监听错误: ${health.body.eventWatcher.error}`);
+      }
+      if (health.body.sessions?.error) {
+        console.log(`Sessions 错误: ${health.body.sessions.error}`);
       }
     }
   }
@@ -626,7 +646,7 @@ async function main() {
       break;
     }
     case "doctor": {
-      await showDoctor(installRoot, dataRoot);
+      await showDoctor(installRoot, dataRoot, codexHome);
       break;
     }
     case "reset-data": {

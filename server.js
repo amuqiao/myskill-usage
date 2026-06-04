@@ -24,6 +24,8 @@ const LOG_DIR = process.env.LOG_DIR ? path.resolve(process.env.LOG_DIR) : "";
 const FILE_STDOUT_LOG = LOG_DIR ? path.join(LOG_DIR, "dashboard.stdout.log") : "";
 const FILE_STDERR_LOG = LOG_DIR ? path.join(LOG_DIR, "dashboard.stderr.log") : "";
 const ENABLE_CODEX_MONITOR = process.env.ENABLE_CODEX_MONITOR === "1";
+const MONITOR_STALE_MS = Math.max(30000, Number(process.env.CODEX_MONITOR_STALE_MS) || 120000);
+const SESSIONS_DIR = path.join(CODEX_HOME, "sessions");
 
 const sseClients = new Set();
 let broadcastTimer = null;
@@ -240,10 +242,27 @@ async function appendEvents(events) {
   }
 
   const normalizedEvents = events.map(normalizeEvent);
-  const payload = normalizedEvents.map((event) => JSON.stringify(event)).join("\n") + "\n";
+  const existingEvents = await readEvents();
+  const knownIds = new Set(existingEvents.map((event) => event.id).filter(Boolean));
+  const created = [];
+
+  for (const event of normalizedEvents) {
+    if (knownIds.has(event.id)) {
+      continue;
+    }
+
+    knownIds.add(event.id);
+    created.push(event);
+  }
+
+  if (!created.length) {
+    return [];
+  }
+
+  const payload = created.map((event) => JSON.stringify(event)).join("\n") + "\n";
   await fsp.appendFile(EVENTS_FILE, payload, "utf8");
   scheduleBroadcast();
-  return normalizedEvents;
+  return created;
 }
 
 async function readEvents() {
@@ -323,17 +342,41 @@ async function getMonitorStatus() {
 
 async function getHealthStatus() {
   let storageError = null;
+  let sessionsError = null;
+  let eventsStat = null;
 
   try {
     await verifyStorage();
+    eventsStat = await fsp.stat(EVENTS_FILE);
   } catch (error) {
     storageError = error.message || String(error);
+  }
+
+  if (ENABLE_CODEX_MONITOR) {
+    try {
+      const stat = await fsp.stat(SESSIONS_DIR);
+      if (!stat.isDirectory()) {
+        sessionsError = "sessions path exists but is not a directory";
+      }
+    } catch (error) {
+      sessionsError = error.message || String(error);
+    }
   }
 
   const monitor = await getMonitorStatus();
   const monitorRuntimeOk =
     !ENABLE_CODEX_MONITOR || Boolean(monitor.runtime && !monitor.runtime.closed);
-  const ok = !storageError && monitorRuntimeOk && serviceHealth.fileLoggingReady;
+  const lastPollMs = monitor.runtime?.lastPollAt
+    ? Date.now() - new Date(monitor.runtime.lastPollAt).getTime()
+    : null;
+  const monitorFresh =
+    !ENABLE_CODEX_MONITOR || (Number.isFinite(lastPollMs) && lastPollMs <= MONITOR_STALE_MS);
+  const ok =
+    !storageError &&
+    !sessionsError &&
+    monitorRuntimeOk &&
+    monitorFresh &&
+    serviceHealth.fileLoggingReady;
 
   return {
     ok,
@@ -344,13 +387,20 @@ async function getHealthStatus() {
     startedAt: SERVER_STARTED_AT,
     uptimeSec: Math.round(process.uptime()),
     codexHome: CODEX_HOME,
+    sessionsDir: SESSIONS_DIR,
     dataDir: DATA_DIR,
     eventsFile: EVENTS_FILE,
     sseClients: sseClients.size,
     storage: {
       ok: !storageError,
       lastCheckAt: serviceHealth.lastStorageCheckAt,
+      eventsFileSizeBytes: eventsStat ? eventsStat.size : null,
       error: storageError || serviceHealth.lastStorageError
+    },
+    sessions: {
+      ok: !sessionsError,
+      path: SESSIONS_DIR,
+      error: sessionsError
     },
     fileLogging: {
       enabled: Boolean(LOG_DIR),
@@ -364,6 +414,11 @@ async function getHealthStatus() {
       mode: serviceHealth.eventWatcherMode,
       startedAt: serviceHealth.eventWatcherStartedAt,
       error: serviceHealth.eventWatcherError
+    },
+    monitorFresh: {
+      ok: monitorFresh,
+      staleAfterMs: MONITOR_STALE_MS,
+      lastPollAgeMs: Number.isFinite(lastPollMs) ? lastPollMs : null
     },
     monitor
   };
